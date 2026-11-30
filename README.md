@@ -5,8 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](Sources/main.swift)
 
-A tiny macOS menu bar app that keeps your Claude Code and Codex limits in sight. It runs
-`claude -p /usage` and reads Codex's authenticated local app-server usage snapshot for you.
+A tiny macOS menu bar app that keeps your Claude Code, Codex and Gemini (Antigravity) limits
+in sight. It runs `claude -p /usage`, reads Codex's authenticated local app-server usage snapshot,
+and queries Antigravity's `agy -p /usage --output-format json` for you.
 
 <p align="center">
   <img src="docs/menubar.png" width="136"
@@ -15,7 +16,7 @@ A tiny macOS menu bar app that keeps your Claude Code and Codex limits in sight.
 
 The item is two rows of small figures beside an icon, session on top and week below. The
 icon is a bot's face, a filled disc with two upright capsule eyes cut out of it, as tall as
-the two rows and no wider, the same for Claude and Codex. A single figure
+the two rows and no wider, the same for Claude, Codex and Gemini. A single figure
 (session or week only) sits centred. The figures keep a fixed "100%" column, so the item
 never changes width as the numbers move. It is drawn as a template image and tinted by the menu bar like every other
 item, in light and dark mode; a figure turns red only past 85% — the one moment the number
@@ -31,7 +32,7 @@ It is the macOS counterpart of the Claude usage module in Omarchy's waybar.
 
 ## Usage
 
-**Click** the item and switch between the **Claude** and **Codex** tabs for either report:
+**Click** the item and switch between the **Claude**, **Codex** and **Gemini** tabs for each report:
 
 ```
 Claude Code · subscription
@@ -62,7 +63,7 @@ Launch at Login
 Quit AI Usage Monitor                ⌘Q
 ```
 
-- **Settings…** — enable or disable monitoring per provider (Claude Code and Codex). A
+- **Settings…** — enable or disable monitoring per provider (Claude Code, Codex and Gemini). A
   disabled provider stops being polled and disappears from the menu bar, tab and report.
 - **Menu Bar Shows** — session percentage (default), week, both (stacked, session on top),
   or icon only.
@@ -83,17 +84,19 @@ Every limit row the CLI reports is rendered, so a plan that reports a separate O
 cap gets its own gauge without any change here.
 
 The model bars show each model's share of recorded token usage over the last seven days.
-They are calculated separately for Claude and Codex from local session records, so they
+They are calculated separately for Claude, Codex and Gemini from local session records, so they
 describe token mix rather than subscription quota. The app reads timestamps, model identifiers,
-and token counts from Claude Code's local records and Codex's session files; it doesn't retain
+and token counts from Claude Code's local records, Codex's session files, and Antigravity's
+local transcripts (`~/.gemini/antigravity-cli/brain/…/transcript.jsonl`); it doesn't retain
 prompt, response, or tool content. If Claude transcripts are unavailable, it falls back to
 Claude Code's daily model totals in `stats-cache.json`.
 
-Two headless entry points, for scripts:
+Headless entry points, for scripts:
 
 ```sh
 /Applications/AIUsageMonitor.app/Contents/MacOS/AIUsageMonitor --print            # limits and window elapsed to stdout
 /Applications/AIUsageMonitor.app/Contents/MacOS/AIUsageMonitor --print-codex      # Codex limits
+/Applications/AIUsageMonitor.app/Contents/MacOS/AIUsageMonitor --print-gemini     # Gemini (Antigravity) limits
 /Applications/AIUsageMonitor.app/Contents/MacOS/AIUsageMonitor --login-item on    # or off / status
 ```
 
@@ -114,8 +117,8 @@ open /Applications/AIUsageMonitor.app
 Re-signing after the copy matters — a moved bundle's ad-hoc signature can otherwise go
 stale and macOS will refuse to launch it.
 
-Requires the Claude Code and/or Codex CLI on the machine, signed in. If one is unavailable,
-its tab shows the error while the other continues to work normally.
+Requires the Claude Code, Codex and/or Antigravity (`agy`) CLI on the machine, signed in. If
+one is unavailable, its tab shows the error while the others continue to work normally.
 
 ## Build
 
@@ -150,7 +153,9 @@ network service of its own. For model shares, it scans recent local Claude trans
 Codex rollouts, using model names, timestamps, and token counts. It honors `CLAUDE_CONFIG_DIR`
 and `CODEX_HOME` when set. Codex limit usage comes from `account/rateLimits/read` on a
 short-lived local `codex app-server` process, including its rolling and weekly windows and
-reset times.
+reset times. Gemini limit usage comes from `agy -p "/usage" --output-format json`, which is
+also a local command with zero token spend and reports both 5-hour and weekly pools with
+exact ISO-8601 reset timestamps.
 
 The `claude` binary is found at `~/.local/bin`, `~/.claude/local`, Homebrew or `/usr/local`,
 falling back to asking a login shell. A refresh that hangs is killed after 45 seconds, and

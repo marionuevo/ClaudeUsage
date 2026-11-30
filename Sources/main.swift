@@ -8,10 +8,12 @@ private let refreshMinutesKey = "ClaudeUsageRefreshMinutes"
 private let selectedServiceKey = "ClaudeUsageSelectedService"
 private let claudeEnabledKey = "ClaudeUsageClaudeEnabled"
 private let codexEnabledKey = "ClaudeUsageCodexEnabled"
+private let geminiEnabledKey = "ClaudeUsageGeminiEnabled"
 
 enum Service: String, CaseIterable {
     case claude = "Claude"
     case codex = "Codex"
+    case gemini = "Gemini"
 }
 
 enum DisplayMode: String, CaseIterable {
@@ -92,6 +94,22 @@ struct CodexReport {
 enum CodexState {
     case loading
     case ready(CodexReport)
+    case failed(String, ModelUsageReport)
+}
+
+struct GeminiReport {
+    var limits: [Limit]
+    var modelUsage = ModelUsageReport()
+    var raw: String
+    var fetchedAt = Date()
+
+    var sessionLimit: Limit? { limits.first(where: { $0.window == 5 * 3600 }) ?? limits.first }
+    var weekLimit: Limit? { limits.first(where: { $0.window == 7 * 86_400 }) ?? limits.dropFirst().first }
+}
+
+enum GeminiState {
+    case loading
+    case ready(GeminiReport)
     case failed(String, ModelUsageReport)
 }
 
@@ -461,6 +479,155 @@ enum CodexReader {
     }
 }
 
+// MARK: - Reading Gemini / Antigravity limits
+
+/// Antigravity's CLI (`agy`) exposes `/usage` in non-interactive JSON mode with
+/// zero token spend. Like Claude and Codex, the CLI handles authentication.
+enum GeminiReader {
+    private static let candidates = [
+        "\(NSHomeDirectory())/.local/bin/agy",
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        "/usr/bin/agy",
+    ]
+
+    static func locateCLI() -> String? {
+        let fm = FileManager.default
+        if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) { return found }
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        shell.arguments = ["-lc", "command -v agy"]
+        let pipe = Pipe()
+        shell.standardOutput = pipe
+        shell.standardError = FileHandle.nullDevice
+        guard (try? shell.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        shell.waitUntilExit()
+        let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return fm.isExecutableFile(atPath: path) ? path : nil
+    }
+
+    static func fetch(completion: @escaping (Result<GeminiReport, UsageError>) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let result = fetchSynchronously()
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private static func fetchSynchronously() -> Result<GeminiReport, UsageError> {
+        let modelUsage = LocalModelUsageReader.read(.gemini)
+        guard let cli = locateCLI() else {
+            return .failure(UsageError(message: "Could not find the `agy` command.", modelUsage: modelUsage))
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cli)
+        process.arguments = ["-p", "/usage", "--output-format", "json", "--print-timeout", "30s"]
+        process.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = [
+            "\(NSHomeDirectory())/.local/bin", "/opt/homebrew/bin", "/usr/local/bin",
+            "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+        ].joined(separator: ":")
+        environment["HOME"] = NSHomeDirectory()
+        process.environment = environment
+
+        let out = Pipe(), err = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+
+        do {
+            try process.run()
+        } catch {
+            return .failure(UsageError(message: "Could not run agy: \(error.localizedDescription)",
+                                       modelUsage: modelUsage))
+        }
+
+        let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: watchdog)
+
+        let stdoutData = out.fileHandleForReading.readDataToEndOfFile()
+        let stderrData = err.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        watchdog.cancel()
+
+        let errorText = String(decoding: stderrData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard process.terminationStatus == 0 else {
+            return .failure(UsageError(message: errorText.isEmpty
+                ? "agy exited with code \(process.terminationStatus)." : errorText,
+                modelUsage: modelUsage))
+        }
+
+        guard let object = (try? JSONSerialization.jsonObject(with: stdoutData)) as? [String: Any],
+              let command = object["command"] as? [String: Any],
+              let data = command["data"] as? [String: Any],
+              let groups = data["groups"] as? [[String: Any]] else {
+            let hint = String(decoding: stdoutData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failure(UsageError(message: hint.isEmpty
+                ? "No usage information returned. Are you signed in?" : hint,
+                modelUsage: modelUsage))
+        }
+
+        let isoFractional = ISO8601DateFormatter()
+        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoStandard = ISO8601DateFormatter()
+        isoStandard.formatOptions = [.withInternetDateTime]
+        let resetFormatter = DateFormatter()
+        resetFormatter.setLocalizedDateFormatFromTemplate("MMMdjmm")
+
+        var limits: [Limit] = []
+        for group in groups {
+            let groupName = group["name"] as? String ?? "Gemini"
+            let shortGroup: String
+            if groupName.lowercased().hasPrefix("gemini") { shortGroup = "Gemini" }
+            else if groupName.lowercased().contains("claude") && groupName.lowercased().contains("gpt") { shortGroup = "Claude & GPT" }
+            else { shortGroup = groupName }
+
+            guard let buckets = group["buckets"] as? [[String: Any]] else { continue }
+            // Show the 5-hour session window ahead of the weekly window, matching Claude and Codex.
+            let ordered = buckets.sorted { lhs, rhs in
+                let lw = (lhs["window"] as? String) == "5h" ? 0 : 1
+                let rw = (rhs["window"] as? String) == "5h" ? 0 : 1
+                return lw < rw
+            }
+
+            for bucket in ordered {
+                guard let remaining = (bucket["remaining_fraction"] as? NSNumber)?.doubleValue else { continue }
+                let percent = max(0, min(100, Int(((1.0 - remaining) * 100.0).rounded())))
+                let windowStr = bucket["window"] as? String ?? ""
+                let window: TimeInterval? = windowStr == "5h" ? 5 * 3600
+                    : windowStr == "weekly" ? 7 * 86_400 : nil
+                let windowLabel = windowStr == "5h" ? "5-hour"
+                    : windowStr == "weekly" ? "Weekly" : (bucket["name"] as? String ?? "Limit")
+
+                let parsedReset = (bucket["reset_time"] as? String).flatMap {
+                    isoFractional.date(from: $0) ?? isoStandard.date(from: $0)
+                }
+                // Unused pools come back with the Unix epoch; skip the clock bar until the window starts.
+                let resetsAt = parsedReset.flatMap { $0.timeIntervalSince1970 > 1 ? $0 : nil }
+                let reset = resetsAt.map { resetFormatter.string(from: $0) }
+
+                limits.append(Limit(label: "\(shortGroup) · \(windowLabel)", percent: percent,
+                                    reset: reset, resetsAt: resetsAt, window: window))
+            }
+        }
+
+        guard !limits.isEmpty else {
+            return .failure(UsageError(message: "No Gemini rate limits were returned. Are you signed in?",
+                                       modelUsage: modelUsage))
+        }
+
+        let rawResponse = (object["response"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let raw = rawResponse.isEmpty
+            ? String(decoding: (try? JSONSerialization.data(withJSONObject: data, options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self)
+            : rawResponse
+        var report = GeminiReport(limits: limits, raw: raw)
+        report.modelUsage = modelUsage
+        return .success(report)
+    }
+}
+
 // MARK: - Local model token history
 
 /// Both providers keep local session records with model, timestamp and token
@@ -505,15 +672,43 @@ enum LocalModelUsageReader {
             claudeHome = nil
             directories = [codexHome.appendingPathComponent("sessions", isDirectory: true),
                            codexHome.appendingPathComponent("archived_sessions", isDirectory: true)]
+        case .gemini:
+            let geminiBase = URL(fileURLWithPath: "\(NSHomeDirectory())/.gemini", isDirectory: true)
+            claudeHome = nil
+            directories = [
+                geminiBase.appendingPathComponent("antigravity-cli/brain", isDirectory: true),
+                geminiBase.appendingPathComponent("antigravity/brain", isDirectory: true),
+            ]
         }
 
         var counts: [String: Int] = [:]
         var seenClaudeMessages = Set<String>()
         var seenCodexResponses = Set<String>()
+        var seenGeminiSteps = Set<String>()
         var codexModelsByFile: [String: String] = [:]
         var codexLegacyTokensByFile: [String: [String: Int]] = [:]
         var codexFilesWithResponseRecords = Set<String>()
         let dateParser = DateParser()
+
+        if service == .gemini {
+            for directory in directories {
+                forEachRecentAntigravityTranscriptLine(in: directory, since: cutoff) { file, line in
+                    guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                          (object["type"] as? String) == "PLANNER_RESPONSE",
+                          let timestamp = (object["created_at"] as? String).flatMap(dateParser.parse),
+                          timestamp >= cutoff,
+                          let model = (object["model"] as? String), !model.isEmpty else { return }
+                    if let stepIndex = (object["step_index"] as? NSNumber)?.intValue,
+                       !seenGeminiSteps.insert("\(file.path)#\(stepIndex)").inserted { return }
+                    let tokens = value(object, snakeCase: "input_tokens", camelCase: "inputTokens")
+                        + value(object, snakeCase: "cache_read_tokens", camelCase: "cacheReadTokens")
+                        + value(object, snakeCase: "output_tokens", camelCase: "outputTokens")
+                    guard tokens > 0 else { return }
+                    counts[model, default: 0] += tokens
+                }
+            }
+            return ModelUsageReport(counts: counts)
+        }
 
         for directory in directories {
             forEachRecentJSONLine(in: directory, since: cutoff) { file, line in
@@ -570,6 +765,8 @@ enum LocalModelUsageReader {
                     guard tokens > 0 else { return }
                     let model = codexModelsByFile[path] ?? "Unknown model"
                     codexLegacyTokensByFile[path, default: [:]][model, default: 0] += tokens
+                case .gemini:
+                    return
                 }
             }
         }
@@ -650,6 +847,27 @@ enum LocalModelUsageReader {
                   values.isRegularFile == true,
                   let modified = values.contentModificationDate, modified >= cutoff else { continue }
             streamLines(from: file, visit: visit)
+        }
+    }
+
+    /// Antigravity keeps per-conversation transcripts under
+    /// `<brain>/<conversation-id>/.system_generated/logs/transcript.jsonl`.
+    private static func forEachRecentAntigravityTranscriptLine(
+        in brainDirectory: URL,
+        since cutoff: Date,
+        visit: (URL, Data) -> Void
+    ) {
+        let fm = FileManager.default
+        guard let conversations = try? fm.contentsOfDirectory(
+            at: brainDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
+        for dir in conversations {
+            let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+            guard let values = try? transcript.resourceValues(forKeys: keys),
+                  values.isRegularFile == true,
+                  let modified = values.contentModificationDate, modified >= cutoff else { continue }
+            streamLines(from: transcript, visit: visit)
         }
     }
 
@@ -916,9 +1134,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var state: State = .loading
     private var codexState: CodexState = .loading
+    private var geminiState: GeminiState = .loading
     private var timer: Timer?
     private var isFetching = false
     private var isFetchingCodex = false
+    private var isFetchingGemini = false
     private var settingsWindow: NSWindow?
 
     private var selectedService: Service {
@@ -956,8 +1176,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { UserDefaults.standard.set(newValue, forKey: codexEnabledKey) }
     }
 
+    private var geminiEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: geminiEnabledKey) == nil
+                ? true : UserDefaults.standard.bool(forKey: geminiEnabledKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: geminiEnabledKey) }
+    }
+
     private func providerEnabled(_ service: Service) -> Bool {
-        service == .claude ? claudeEnabled : codexEnabled
+        switch service {
+        case .claude: return claudeEnabled
+        case .codex:  return codexEnabled
+        case .gemini: return geminiEnabled
+        }
     }
 
     // MARK: Lifecycle
@@ -1022,6 +1254,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.updateAfterFetch()
             }
         }
+        if geminiEnabled && !isFetchingGemini {
+            isFetchingGemini = true
+            if case .failed = geminiState { geminiState = .loading; updateButton() }
+            GeminiReader.fetch { [weak self] result in
+                guard let self else { return }
+                self.isFetchingGemini = false
+                switch result {
+                case .success(let report): self.geminiState = .ready(report)
+                case .failure(let error): self.geminiState = .failed(error.message, error.modelUsage)
+                }
+                self.updateAfterFetch()
+            }
+        }
     }
 
     private func updateAfterFetch() {
@@ -1052,7 +1297,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         switch service {
         case .claude: updateClaudeButton(button)
-        case .codex: updateCodexButton(button)
+        case .codex:  updateCodexButton(button)
+        case .gemini: updateGeminiButton(button)
         }
     }
 
@@ -1080,6 +1326,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .failed:
             button.image = MenuBarImage.image([.plain("!")])
             button.toolTip = "AI Usage Monitor — could not read limits (click for details)"
+        case .ready(let report):
+            button.image = MenuBarImage.image(values(session: report.sessionLimit, week: report.weekLimit))
+            button.toolTip = report.limits.map { "\($0.label): \($0.percent)% used" }.joined(separator: "\n")
+        }
+    }
+
+    private func updateGeminiButton(_ button: NSStatusBarButton) {
+        switch geminiState {
+        case .loading:
+            button.image = MenuBarImage.image([.plain("…")])
+            button.toolTip = "AI Usage Monitor — reading Gemini limits…"
+        case .failed:
+            button.image = MenuBarImage.image([.plain("!")])
+            button.toolTip = "AI Usage Monitor — could not read Gemini limits (click for details)"
         case .ready(let report):
             button.image = MenuBarImage.image(values(session: report.sessionLimit, week: report.weekLimit))
             button.toolTip = report.limits.map { "\($0.label): \($0.percent)% used" }.joined(separator: "\n")
@@ -1120,6 +1380,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 addClaudeReport(to: menu)
             case .codex:
                 addCodexReport(to: menu)
+            case .gemini:
+                addGeminiReport(to: menu)
             }
         }
 
@@ -1215,6 +1477,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func addGeminiReport(to menu: NSMenu) {
+        switch geminiState {
+        case .loading:
+            menu.addItem(info("Reading Gemini limits…"))
+        case .failed(let message, let modelUsage):
+            menu.addItem(info("Could not read Gemini limits"))
+            menu.addItem(wrappedInfo(message, heading: true))
+            addModelUsageSection(modelUsage, to: menu)
+        case .ready(let report):
+            menu.addItem(info("Gemini · Antigravity", small: true, muted: true))
+            menu.addItem(.separator())
+            for limit in report.limits { addLimitRows(limit, to: menu) }
+            addModelUsageSection(report.modelUsage, to: menu)
+        }
+    }
+
     private func addModelUsageSection(_ report: ModelUsageReport, to menu: NSMenu) {
         menu.addItem(.separator())
         menu.addItem(info("Model token share · last 7 days", small: true, muted: true))
@@ -1246,7 +1524,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshTitle() -> String {
-        if (selectedService == .claude ? isFetching : isFetchingCodex) { return "Refreshing…" }
+        let fetching: Bool
+        switch selectedService {
+        case .claude: fetching = isFetching
+        case .codex:  fetching = isFetchingCodex
+        case .gemini: fetching = isFetchingGemini
+        }
+        if fetching { return "Refreshing…" }
         let date: Date
         switch selectedService {
         case .claude:
@@ -1254,6 +1538,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             date = report.fetchedAt
         case .codex:
             guard case .ready(let report) = codexState else { return "Refresh Now" }
+            date = report.fetchedAt
+        case .gemini:
+            guard case .ready(let report) = geminiState else { return "Refresh Now" }
             date = report.fetchedAt
         }
         let formatter = DateFormatter()
@@ -1357,6 +1644,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch service {
         case .claude: if case .ready(let report) = state { return report.raw }
         case .codex:  if case .ready(let report) = codexState { return report.raw }
+        case .gemini: if case .ready(let report) = geminiState { return report.raw }
         }
         return nil
     }
@@ -1395,7 +1683,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func buildSettingsWindow() {
         let contentWidth: CGFloat = 340
-        let contentHeight: CGFloat = 164
+        let contentHeight: CGFloat = 186
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: contentWidth, height: contentHeight),
             styleMask: [.titled, .closable],
@@ -1419,6 +1707,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .codex:
                 return NSButton(checkboxWithTitle:
                     "Monitor Codex limits", target: self, action: #selector(toggleCodex(_:)))
+            case .gemini:
+                return NSButton(checkboxWithTitle:
+                    "Monitor Gemini limits", target: self, action: #selector(toggleGemini(_:)))
             }
         }
 
@@ -1431,6 +1722,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         codexToggle.state = codexEnabled ? .on : .off
         codexToggle.frame = NSRect(x: 20, y: contentHeight - 100, width: contentWidth - 40, height: 20)
         content.addSubview(codexToggle)
+
+        let geminiToggle = providerRow(.gemini, y: contentHeight - 122)
+        geminiToggle.state = geminiEnabled ? .on : .off
+        geminiToggle.frame = NSRect(x: 20, y: contentHeight - 122, width: contentWidth - 40, height: 20)
+        content.addSubview(geminiToggle)
 
         let note = NSTextField(wrappingLabelWithString:
             "Turn a provider off while you are not subscribed to it; the app stops polling it and hides its tab. Re-enable any time.")
@@ -1447,6 +1743,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch service {
         case .claude: claudeEnabled = enabled
         case .codex:  codexEnabled = enabled
+        case .gemini: geminiEnabled = enabled
         }
         if !providerEnabled(selectedService), let first = enabledServices.first {
             // Writing the default directly avoids the setter's updateButton recursion.
@@ -1463,6 +1760,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleCodex(_ sender: NSButton) {
         setEnabled(.codex, enabled: sender.state == .on)
+    }
+
+    @objc private func toggleGemini(_ sender: NSButton) {
+        setEnabled(.gemini, enabled: sender.state == .on)
     }
 
     @objc private func toggleLaunchAtLogin() {
@@ -1547,6 +1848,31 @@ if CommandLine.arguments.contains("--print-codex") {
         switch result {
         case .success(let report):
             report.limits.forEach(printLimit)
+        case .failure(let error):
+            FileHandle.standardError.write(Data("AIUsageMonitor: \(error.message)\n".utf8))
+            code = 1
+        }
+        semaphore.signal()
+    }
+    while semaphore.wait(timeout: .now()) == .timedOut {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    }
+    exit(code)
+}
+
+if CommandLine.arguments.contains("--print-gemini") {
+    let semaphore = DispatchSemaphore(value: 0)
+    var code: Int32 = 0
+    GeminiReader.fetch { result in
+        switch result {
+        case .success(let report):
+            report.limits.forEach(printLimit)
+            if !report.modelUsage.entries.isEmpty {
+                print("Models (last 7d):")
+                for entry in report.modelUsage.entries {
+                    print("  \(entry.model): \(entry.percentageLabel)")
+                }
+            }
         case .failure(let error):
             FileHandle.standardError.write(Data("AIUsageMonitor: \(error.message)\n".utf8))
             code = 1
